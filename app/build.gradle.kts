@@ -50,7 +50,7 @@ android {
             // Open only this JDK package in the forked unit-test JVM; Android production processes are unaffected.
             it.jvmArgs("--add-opens=java.base/java.net=ALL-UNNAMED")
             it.testLogging {
-                events("failed", "standardOut", "standardError")
+                events("failed", "passed", "standardOut", "standardError")
                 exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
             }
         }
