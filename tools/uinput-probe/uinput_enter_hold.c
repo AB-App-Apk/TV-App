@@ -56,14 +56,27 @@ static int64_t monotonic_ns(void) {
     return ((int64_t)now.tv_sec * INT64_C(1000000000)) + now.tv_nsec;
 }
 
-static void log_state(const char *state) {
+/*
+ * Print one telemetry line and push it to the output file before returning.
+ * Returns -1 if the line could not be written or flushed.
+ *
+ * The host parses this output after the process exits and reads a missing
+ * STATE=KEY_DOWN_BEGIN line as proof that no key-down was attempted. That proof
+ * only holds if main() refuses to inject whenever this call failed.
+ */
+static int log_state(const char *state) {
     int64_t now = monotonic_ns();
+    int printed;
+
     if (now >= 0) {
-        printf("STATE=%s MONOTONIC_NS=%" PRId64 "\n", state, now);
+        printed = printf("STATE=%s MONOTONIC_NS=%" PRId64 "\n", state, now);
     } else {
-        printf("STATE=%s CLOCK_ERROR=%d\n", state, errno);
+        printed = printf("STATE=%s CLOCK_ERROR=%d\n", state, errno);
     }
-    fflush(stdout);
+    if (printed < 0 || fflush(stdout) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 static int wait_until_ns(int64_t deadline_ns) {
@@ -192,13 +205,16 @@ int main(void) {
     printf("NATIVE=UINPUT_ENTER_HOLD ABI_TARGET=armeabi-v7a KEY=KEY_ENTER CODE=%d HOLD_MS=%d\n",
            KEY_ENTER, HOLD_DURATION_MS);
 
+    /* Every exit now ends with a terminal STATE line (PASS or FAIL), early exits included. */
     if (install_signal_handlers() < 0) {
+        log_state("UINPUT_ENTER_HOLD_FAIL");
         return 1;
     }
 
     g_fd = open("/dev/uinput", O_WRONLY | O_CLOEXEC);
     if (g_fd < 0) {
         perror("open /dev/uinput");
+        log_state("UINPUT_ENTER_HOLD_FAIL");
         return 1;
     }
     log_state("UINPUT_OPEN");
@@ -246,9 +262,18 @@ int main(void) {
         goto finish;
     }
 
+    /*
+     * Log before act: KEY_DOWN_BEGIN must be on disk before the first injection,
+     * because the host reads its absence as proof that nothing was injected.
+     * If the line cannot be written, do not inject.
+     */
+    if (log_state("KEY_DOWN_BEGIN") < 0) {
+        fprintf(stderr, "KEY_DOWN_TELEMETRY_FAILED errno=%d (%s); not injecting\n",
+                errno, strerror(errno));
+        goto finish;
+    }
     /* Mark uncertain state before writing so every ambiguous failure attempts KEY_UP. */
     g_key_may_be_down = 1;
-    log_state("KEY_DOWN_BEGIN");
     if (send_enter_transition(1) < 0) {
         fprintf(stderr, "KEY_DOWN_WRITE_FAILED errno=%d (%s)\n", errno, strerror(errno));
         goto finish;

@@ -2,6 +2,7 @@ package com.example.tvdash
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -15,6 +16,10 @@ import java.util.concurrent.TimeUnit
  *
  * The binary is packaged as an APK asset rather than loaded as an Android library. Its SHA-256
  * manifest is checked before execution, and the copied file is kept in this app's no-backup area.
+ *
+ * In-flight marker: a small file written (and fsynced) before su is launched. It is deleted after an
+ * outcome that proves no child is left, and it expires on its own after [QUARANTINE_TTL_MS] or at the
+ * next boot, so a single uncertain outcome can never switch Long OK off for good.
  */
 internal object UinputEnterHold {
     private const val TAG = "TvDashUinput"
@@ -33,12 +38,20 @@ internal object UinputEnterHold {
     private const val KILL_GRACE_MS = 250L
 
     /**
-     * A durable marker survives app-process death. It is created before root launch and removed
-     * only after a fully audited successful exit, preventing a restarted app from overlapping an
-     * orphaned su/native child after a crash or timeout.
+     * How long an in-flight marker blocks a new launch. A child started by an earlier dispatch can outlive
+     * TV Dash's wait in two ways: the native binary's own alarm(6 s), and a root manager that completes a
+     * pending grant after its su client was killed. 90 s outlasts both with margin; verify it against your
+     * su implementation.
      */
-    @Volatile
-    private var nativeDispatchQuarantined = false
+    internal const val QUARANTINE_TTL_MS = 90_000L
+
+    private const val BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
+    private const val MARKER_V2 = "v2"
+
+    // Telemetry tokens printed by tools/uinput-probe/uinput_enter_hold.c. Keep both files in step.
+    private const val NATIVE_BANNER = "NATIVE=UINPUT_ENTER_HOLD"
+    private const val STATE_KEY_DOWN_BEGIN = "STATE=KEY_DOWN_BEGIN"
+    private const val STATE_FAIL = "STATE=UINPUT_ENTER_HOLD_FAIL"
 
     internal enum class Result {
         SENT,
@@ -48,56 +61,48 @@ internal object UinputEnterHold {
 
     /**
      * SENT means the native program reported the complete down/hold/up/cleanup sequence.
+     * UNAVAILABLE means nothing was injected, so the caller may use another input route.
      * UNCERTAIN means a key-down may have reached Android; callers must not try another input route.
      */
     @Synchronized
     fun dispatch(context: Context): Result {
-        if (nativeDispatchQuarantined) {
-            A11yDiagnostics.recordEvent(
-                context,
-                "uinput-blocked",
-                "reason=in-memory-quarantine"
-            )
-            Log.e(TAG, "native dispatch quarantined after a previous uncertain process outcome")
-            return Result.UNCERTAIN
-        }
-
         val appContext = context.applicationContext
         val quarantineFile = File(appContext.noBackupFilesDir, "$BINARY_NAME.quarantine")
-        if (nativeDispatchQuarantined || quarantineFile.exists()) {
+
+        if (quarantineActive(quarantineFile, SystemClock.elapsedRealtime(), System.currentTimeMillis(), bootId())) {
             A11yDiagnostics.recordEvent(
                 appContext,
                 "uinput-blocked",
-                "reason=durable-quarantine"
+                "reason=quarantine ttlMs=$QUARANTINE_TTL_MS"
             )
-            nativeDispatchQuarantined = true
-            Log.e(TAG, "durable native dispatch quarantine exists; refusing another root launch")
+            Log.e(
+                TAG,
+                "native dispatch refused: an earlier uncertain outcome left an in-flight marker " +
+                    "(it expires within $QUARANTINE_TTL_MS ms)"
+            )
             return Result.UNCERTAIN
         }
 
         val executable = installAndVerify(appContext) ?: return Result.UNAVAILABLE
         val outputFile = File(appContext.noBackupFilesDir, "$BINARY_NAME.output")
 
-        // Persist quarantine before starting su. If the app dies between this point and audited
-        // completion, a restarted app cannot issue a second potentially overlapping key sequence.
+        // Persist the marker before starting su. If that fails nothing has been launched, so nothing can be
+        // in flight and the accessibility route stays available.
         try {
-            FileOutputStream(quarantineFile).use { marker ->
-                marker.write("NATIVE_DISPATCH_IN_PROGRESS".toByteArray(Charsets.UTF_8))
-                marker.fd.sync()
-            }
+            writeMarker(quarantineFile, bootId(), SystemClock.elapsedRealtime())
         } catch (e: Exception) {
-            nativeDispatchQuarantined = true
+            runCatching { quarantineFile.delete() }
             A11yDiagnostics.recordEvent(
                 appContext,
-                "uinput-quarantine-failed",
-                "exception=${e.javaClass.name} message=${e.message ?: "no-message"}"
+                "uinput-marker-failed",
+                "result=UNAVAILABLE exception=${e.javaClass.name} message=${e.message ?: "no-message"}"
             )
-            Log.e(TAG, "could not persist native dispatch quarantine; refusing root launch", e)
-            return Result.UNCERTAIN
+            Log.w(TAG, "could not persist the in-flight marker; nothing was launched", e)
+            return Result.UNAVAILABLE
         }
 
         // A start failure is the only post-staging condition that proves native execution did not
-        // begin. Remove the durable marker before allowing accessibility fallback.
+        // begin. Remove the marker before allowing accessibility fallback.
         val process = try {
             ProcessBuilder(
                 "su", "0", "sh", "-c", "exec \"\$1\"", "tvdash-uinput", executable.absolutePath
@@ -107,13 +112,12 @@ internal object UinputEnterHold {
                 .start()
         } catch (e: Exception) {
             val markerRemoved = runCatching { quarantineFile.delete() }.getOrDefault(false)
-            nativeDispatchQuarantined = !markerRemoved
             A11yDiagnostics.recordEvent(
                 appContext,
                 "uinput-launch-failed",
                 "exception=${e.javaClass.name} message=${e.message ?: "no-message"} markerRemoved=$markerRemoved"
             )
-            Log.w(TAG, "native process could not be started; quarantineRemoved=$markerRemoved", e)
+            Log.w(TAG, "native process could not be started; markerRemoved=$markerRemoved", e)
             return if (markerRemoved) Result.UNAVAILABLE else Result.UNCERTAIN
         }
 
@@ -126,7 +130,6 @@ internal object UinputEnterHold {
         try {
             if (!process.waitFor(PROCESS_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 val terminated = terminateProcess(process)
-                nativeDispatchQuarantined = true
                 A11yDiagnostics.recordEvent(
                     appContext,
                     "uinput-result",
@@ -134,7 +137,8 @@ internal object UinputEnterHold {
                 )
                 Log.e(
                     TAG,
-                    "native process timed out; result=UNCERTAIN terminationConfirmed=$terminated; fallback prohibited"
+                    "native process timed out; result=UNCERTAIN terminationConfirmed=$terminated; " +
+                        "marker retained, fallback prohibited"
                 )
                 return Result.UNCERTAIN
             }
@@ -142,7 +146,6 @@ internal object UinputEnterHold {
             val exitCode = process.exitValue()
             val output = readNativeOutput(outputFile)
             if (output == null) {
-                nativeDispatchQuarantined = true
                 A11yDiagnostics.recordEvent(
                     appContext,
                     "uinput-result",
@@ -153,38 +156,40 @@ internal object UinputEnterHold {
             }
 
             logNativeOutput(output)
-            val result = auditResult(exitCode, output)
+            val result = classify(exitCode, output)
             A11yDiagnostics.recordEvent(
                 appContext,
                 "uinput-result",
                 "result=$result exitCode=$exitCode"
             )
-            if (result == Result.SENT) {
+            if (result == Result.UNCERTAIN) {
+                A11yDiagnostics.recordEvent(
+                    appContext,
+                    "uinput-quarantined",
+                    "reason=native-lifecycle-audit-failed exitCode=$exitCode ttlMs=$QUARANTINE_TTL_MS"
+                )
+                Log.e(TAG, "native process outcome failed lifecycle audit; marker retained until it expires")
+            } else {
+                // SENT, or provably nothing injected: no child is left, so the marker has done its job.
                 val markerRemoved = runCatching { quarantineFile.delete() }.getOrDefault(false)
                 if (!markerRemoved) {
-                    nativeDispatchQuarantined = true
                     A11yDiagnostics.recordEvent(
                         appContext,
                         "uinput-quarantine-remove-failed",
                         "result=UNCERTAIN reason=marker-delete-failed"
                     )
-                    Log.e(TAG, "successful native sequence but quarantine marker removal failed; result=UNCERTAIN")
+                    Log.e(
+                        TAG,
+                        "marker removal failed after result=$result; reporting UNCERTAIN " +
+                            "(the marker expires on its own)"
+                    )
                     return Result.UNCERTAIN
                 }
-            } else {
-                nativeDispatchQuarantined = true
-                A11yDiagnostics.recordEvent(
-                    appContext,
-                    "uinput-quarantined",
-                    "reason=native-lifecycle-audit-failed exitCode=$exitCode"
-                )
-                Log.e(TAG, "native process outcome failed lifecycle audit; durable dispatch quarantine retained")
             }
             Log.i(TAG, "dispatch result=$result exitCode=$exitCode")
             return result
         } catch (e: InterruptedException) {
             val terminated = terminateProcess(process)
-            nativeDispatchQuarantined = true
             A11yDiagnostics.recordEvent(
                 appContext,
                 "uinput-result",
@@ -199,11 +204,11 @@ internal object UinputEnterHold {
             return Result.UNCERTAIN
         } catch (e: Exception) {
             val terminated = terminateProcess(process)
-            nativeDispatchQuarantined = true
             A11yDiagnostics.recordEvent(
                 appContext,
                 "uinput-result",
-                "result=UNCERTAIN reason=post-start-exception exception=${e.javaClass.name} message=${e.message ?: "no-message"} terminationConfirmed=$terminated"
+                "result=UNCERTAIN reason=post-start-exception exception=${e.javaClass.name} " +
+                    "message=${e.message ?: "no-message"} terminationConfirmed=$terminated"
             )
             Log.w(
                 TAG,
@@ -214,7 +219,6 @@ internal object UinputEnterHold {
         } finally {
             // Defensive final guard: never let a live Process object escape dispatch silently.
             if (process.isAlive) {
-                nativeDispatchQuarantined = true
                 val terminated = terminateProcess(process)
                 A11yDiagnostics.recordEvent(
                     appContext,
@@ -236,6 +240,76 @@ internal object UinputEnterHold {
             }
         }
     }
+
+    // ---------------------------------------------------------------- in-flight marker
+
+    /** The kernel boot id, or "" if this app may not read it. */
+    private fun bootId(): String =
+        runCatching { File(BOOT_ID_FILE).readText().trim() }.getOrDefault("")
+
+    /** Writes and fsyncs the in-flight marker: "v2", the boot id, then elapsedRealtime in ms, one per line. */
+    internal fun writeMarker(file: File, bootId: String, elapsedNowMs: Long) {
+        FileOutputStream(file).use { marker ->
+            marker.write("$MARKER_V2\n$bootId\n$elapsedNowMs\n".toByteArray(Charsets.UTF_8))
+            marker.fd.sync()
+        }
+    }
+
+    /**
+     * True while a child started by an earlier dispatch may still be running; deletes the marker once it
+     * provably cannot be.
+     *
+     * A v2 marker is expired when the device has rebooted since it was written (every process died with it)
+     * or when it is at least [QUARANTINE_TTL_MS] old. A boot id that cannot be read never counts as a reboot;
+     * elapsedRealtime going backwards covers that case. A v1 marker from an earlier build, or a torn write,
+     * has no usable timestamp, so its file age on the wall clock decides, and a modification time in the
+     * future counts as expired. A marker that cannot be deleted stays in force: failure is always
+     * fail-closed, and always bounded.
+     */
+    internal fun quarantineActive(file: File, elapsedNowMs: Long, wallNowMs: Long, currentBootId: String): Boolean {
+        if (!file.exists()) return false
+        val body = runCatching { file.readLines() }.getOrDefault(emptyList())
+        val started = body.getOrNull(2)?.toLongOrNull()
+        val expired = if (body.firstOrNull() == MARKER_V2 && started != null) {
+            val markerBoot = body.getOrNull(1).orEmpty()
+            val rebooted = (markerBoot.isNotEmpty() && currentBootId.isNotEmpty() && markerBoot != currentBootId) ||
+                elapsedNowMs < started
+            rebooted || elapsedNowMs - started >= QUARANTINE_TTL_MS
+        } else {
+            (wallNowMs - file.lastModified()) !in 0L until QUARANTINE_TTL_MS
+        }
+        return if (expired) !file.delete() else true
+    }
+
+    // ---------------------------------------------------------------- outcome classification
+
+    /**
+     * Classifies a run whose su process exited on its own.
+     *
+     * SENT: the complete success sequence. UNAVAILABLE: provably nothing was injected, so another input route
+     * is safe. UNCERTAIN: anything else.
+     *
+     * "Nothing was injected" needs positive evidence. The native binary logs and flushes STATE=KEY_DOWN_BEGIN
+     * before its first key-down write and refuses to inject when that line cannot be written, so the line's
+     * absence from the finished output proves that no key-down was attempted. The run must also have ended
+     * without injecting (a terminal FAIL line) or never have started (no banner), and su must have reported a
+     * failure (exit code other than 0): a synchronous su cannot return 0 with incomplete telemetry, so that
+     * combination is never trusted. This assumes a synchronous su client that returns only when its command
+     * has finished.
+     */
+    internal fun classify(exitCode: Int, output: String): Result {
+        if (auditResult(exitCode, output) == Result.SENT) return Result.SENT
+        val injected = output.contains(STATE_KEY_DOWN_BEGIN)
+        val endedWithoutInjecting = output.contains(STATE_FAIL)
+        val neverRan = !output.contains(NATIVE_BANNER)
+        return if (exitCode != 0 && !injected && (endedWithoutInjecting || neverRan)) {
+            Result.UNAVAILABLE
+        } else {
+            Result.UNCERTAIN
+        }
+    }
+
+    // ---------------------------------------------------------------- staging
 
     private fun stagingUnavailable(
         context: Context,
@@ -370,9 +444,8 @@ internal object UinputEnterHold {
     }
 
     /**
-     * After root launch, telemetry cannot prove that a missing KEY_DOWN marker was never emitted:
-     * stdout itself may be truncated or lost. Therefore only the complete success sequence is SENT;
-     * every other completed native execution is UNCERTAIN and retains durable quarantine.
+     * Only the complete success sequence is SENT; everything else is UNCERTAIN here, and [classify] decides
+     * whether the rest is provably non-injecting.
      */
     private fun auditResult(exitCode: Int, output: String): Result {
         val requiredStates = listOf(
